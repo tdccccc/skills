@@ -37,6 +37,7 @@ ln -sfn /path/to/skills/helm ~/.agents/skills/helm
 | 客户端 | 默认目录 |
 |---|---|
 | Claude Code | `~/.claude/skills/` |
+| Antigravity | `~/.gemini/config/skills/` |
 | ZCode | `~/.agents/skills/` 或 `~/.zcode/skills/`（任选其一） |
 
 安装或更新后重启客户端或新开会话。
@@ -48,6 +49,7 @@ ln -sfn /path/to/skills/helm ~/.agents/skills/helm
 - [architecture-map](architecture-map/SKILL.md)：基于代码和可执行配置创建、更新或审计当前实现的交互式架构地图报告。
 - [tocodex](tocodex/README.md)：把明确任务委托给 Codex CLI，并读取结果。
 - [agy-collaborator](agy-collaborator/SKILL.md)：调用本机 Antigravity CLI（`agy`）作为子代理，协作完成大范围调研、对抗式 Code Review 或大规模重构。
+- [claude-collaborator](claude-collaborator/SKILL.md)：在 Antigravity 中调用本机 Claude Code CLI（`claude`）作为子代理，配合 `~/agent-configs/cc/` 配置文件协作完成大范围调研、对抗式 Code Review 或大规模重构。
 - [grill-me](grill-me/SKILL.md)：通过持续追问帮助梳理和检验设计。
 - [grill-with-docs](grill-with-docs/SKILL.md)：在设计访谈过程中同步形成领域术语和 ADR。
 - [domain-modeling](domain-modeling/SKILL.md)：维护领域语言、术语和架构决策。
