@@ -6,8 +6,18 @@ Delegate tasks to Codex CLI from Claude Code, then summarize the results.
 
 ## Install
 
+Ask Claude Code to install it:
+
+```text
+Install the `tocodex` skill from https://github.com/tdccccc/skills into ~/.claude/skills/tocodex.
+```
+
+Or copy it manually (use `ln -sfn` for local development):
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tdccccc/skills/main/bootstrap.sh | bash
+git clone https://github.com/tdccccc/skills.git
+mkdir -p ~/.claude/skills
+cp -R skills/tocodex ~/.claude/skills/tocodex
 ```
 
 ## Usage

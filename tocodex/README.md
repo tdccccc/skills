@@ -6,8 +6,18 @@
 
 ## 安装
 
+让 Claude Code 直接安装：
+
+```text
+请把 https://github.com/tdccccc/skills 中的 tocodex 安装到 ~/.claude/skills/tocodex。
+```
+
+或手动复制（本地开发可用 `ln -sfn` 软链）：
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/tdccccc/skills/main/bootstrap.sh | bash
+git clone https://github.com/tdccccc/skills.git
+mkdir -p ~/.claude/skills
+cp -R skills/tocodex ~/.claude/skills/tocodex
 ```
 
 ## 使用

@@ -8,17 +8,27 @@ Helm 适合准备实际执行、而且一次会话做不完、方向还不确定
 
 ## 安装
 
-### Claude Code
+### 方式一：让 Agent 安装（推荐）
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/tdccccc/skills/main/bootstrap.sh | bash
+直接把下面这段话发给你的 Agent：
+
+```text
+请把 https://github.com/tdccccc/skills 中的 helm 安装到当前客户端的用户级 skills 目录。
 ```
 
-本地开发可以使用 `./install.sh --link`。
+### 方式二：手动复制或软链
 
-### ZCode
+克隆仓库后，把 `helm` 目录复制或软链到你的客户端 skills 目录：
 
-把 Helm 链到一个用户级目录：
+- **Claude Code**：
+
+```bash
+mkdir -p ~/.claude/skills
+cp -R /path/to/skills/helm ~/.claude/skills/helm
+# 本地开发可用软链：ln -sfn /path/to/skills/helm ~/.claude/skills/helm
+```
+
+- **ZCode**（也可用 `~/.zcode/skills/`）：
 
 ```bash
 mkdir -p ~/.agents/skills
@@ -33,7 +43,7 @@ ln -sfn /path/to/skills/grill-with-docs ~/.agents/skills/grill-with-docs
 ln -sfn /path/to/skills/domain-modeling ~/.agents/skills/domain-modeling
 ```
 
-也可以使用 `~/.zcode/skills/`。安装或更新后新开会话。
+安装或更新后重启客户端或新开会话。
 
 ## 怎么用
 

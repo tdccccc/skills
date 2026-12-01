@@ -4,38 +4,42 @@
 
 ## 安装
 
-### Claude Code
+### 方式一：让 Agent 安装（推荐）
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/tdccccc/skills/main/bootstrap.sh | bash
+直接把下面这段话发给你的 Agent（Claude Code、ZCode、Codex 等）：
+
+```text
+请把 https://github.com/tdccccc/skills 中的 skills 安装到当前客户端的用户级 skills 目录（可安装全部，或只安装我指定的几个）。如果目标目录已有同名 skill，先和我确认再覆盖。
 ```
 
-安装完成后重启 Claude Code。克隆仓库开发时可以使用软链：
+### 方式二：手动复制或软链
+
+先克隆仓库到本地：
 
 ```bash
-git clone <repo-url> personal-skills
-cd personal-skills
-./install.sh --link
+git clone https://github.com/tdccccc/skills.git
 ```
 
-常用选项：
+再把需要的 skill 目录复制到对应客户端的 skills 目录（本地开发可使用 `ln -sfn` 软链）：
 
 ```bash
-./install.sh --no-force
-./install.sh --dest /path/to/skills
-./install.sh --dry-run
-```
+# 示例：复制到 Claude Code
+mkdir -p ~/.claude/skills
+cp -R /path/to/skills/helm ~/.claude/skills/helm
 
-### ZCode
-
-把需要的 skill 链到 `~/.agents/skills/` 或 `~/.zcode/skills/`。同一份 skill 选择一个目录即可，例如：
-
-```bash
+# 示例：软链到 ZCode
 mkdir -p ~/.agents/skills
 ln -sfn /path/to/skills/helm ~/.agents/skills/helm
 ```
 
-安装或更新后新开会话。
+常见客户端的用户级 skills 目录：
+
+| 客户端 | 默认目录 |
+|---|---|
+| Claude Code | `~/.claude/skills/` |
+| ZCode | `~/.agents/skills/` 或 `~/.zcode/skills/`（任选其一） |
+
+安装或更新后重启客户端或新开会话。
 
 ## 有哪些 skills
 
@@ -64,7 +68,7 @@ ln -sfn /path/to/skills/helm ~/.agents/skills/helm
 
 ## 更新与卸载
 
-再次运行安装命令即可更新。卸载时删除对应的 skill 目录，然后重启客户端：
+通过软链安装时，在本地仓库执行 `git pull` 即可更新；通过复制安装时，重新复制对应目录或让 Agent 更新即可。卸载时删除对应的 skill 目录，然后重启客户端或新开会话：
 
 ```bash
 rm -rf ~/.claude/skills/<skill-name>

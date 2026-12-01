@@ -1,7 +1,6 @@
 ---
 name: architecture-map
 description: 'Create, update, and audit a repository architecture map report that explains the verified current implementation as an interactive single-file HTML report with drill-down diagrams. Use when the user asks for a technical report, implementation report, or current-state architecture / technology documentation, to synchronize technical documentation after accepted code changes, or mentions architecture-map, 架构地图, 架构报告, 技术报告, 开发报告, 更新技术报告, or 审计技术报告. Not for changelogs, decision rationale, plans, prompts, execution logs, or forward-looking architecture design.'
-install-targets: claude
 ---
 
 # Architecture Map

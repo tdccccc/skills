@@ -32,7 +32,7 @@ class ArchitectureMapSkillContractTests(unittest.TestCase):
     def test_frontmatter_and_supporting_files(self):
         self.assertRegex(
             self.skill,
-            r"\A---\nname: architecture-map\n(?:.*\n)*?install-targets: claude\n---\n",
+            r"\A---\nname: architecture-map\n(?:.*\n)*?description: .+\n---\n",
         )
         self.assertIn("`REFERENCE.md`", self.skill)
         self.assertIn("`templates/architecture-map.html`", self.skill)

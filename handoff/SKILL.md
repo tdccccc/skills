@@ -2,7 +2,6 @@
 name: handoff
 description: 'Create or resume a concise, verifiable handoff between Claude Code sessions. Use only when explicitly invoked with /handoff. This is a standalone workflow: do not invoke, combine with, or update other skills while it is active.'
 disable-model-invocation: true
-install-targets: claude
 ---
 
 # Handoff

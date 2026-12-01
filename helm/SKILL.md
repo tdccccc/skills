@@ -1,7 +1,6 @@
 ---
 name: helm
 description: 'Goal-and-phase workflow for work too long or too uncertain to hold in one sitting: lock a checkable goal, plan only the current phase, accept work on observed evidence, and steer (fix the plan or change the goal) when reality diverges. Use when starting or resuming work that will span sessions or hand off between agents, a migration or broad refactor, or a feature whose path or goal is still uncertain; when the user wants to plan first and then execute; or when they mention helm, goal.md, phase plan, re-steer, or "先定目标再做". Skip well-scoped work that fits one session with obvious success, one-line fixes, and brainstorming with no intent to execute soon.'
-install-targets: claude
 ---
 
 # Helm
