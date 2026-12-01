@@ -47,6 +47,7 @@ ln -sfn /path/to/skills/helm ~/.agents/skills/helm
 - [handoff](handoff/SKILL.md)：把当前工作整理成可核验的跨会话交接文档，或在新会话中核验并恢复任务锚点。
 - [architecture-map](architecture-map/SKILL.md)：基于代码和可执行配置创建、更新或审计当前实现的交互式架构地图报告。
 - [tocodex](tocodex/README.md)：把明确任务委托给 Codex CLI，并读取结果。
+- [agy-collaborator](agy-collaborator/SKILL.md)：调用本机 Antigravity CLI（`agy`）作为子代理，协作完成大范围调研、对抗式 Code Review 或大规模重构。
 - [grill-me](grill-me/SKILL.md)：通过持续追问帮助梳理和检验设计。
 - [grill-with-docs](grill-with-docs/SKILL.md)：在设计访谈过程中同步形成领域术语和 ADR。
 - [domain-modeling](domain-modeling/SKILL.md)：维护领域语言、术语和架构决策。
