@@ -17,6 +17,13 @@ Key features:
     path refactors in `README.md` / `report.md`)
   - Parses `BACKLOG.md` / `RESEARCH_BACKLOG.md` robustly (`OPEN`, `PARTIAL_RESOLVED`,
     `RESOLVED`, `DONE`, `DROPPED (...)`) and falls back to P1 ideas when no P0 ideas exist
+  - Enforces the 3 PI Control Gates:
+    1. Pace Gate (`PI_BRIEF*.md` sign-off every `--brief-every` completed units)
+    2. Complexity Gate (`meta.concepts_used` cross-checked against `PI_APPROVED` rows in `CONCEPTS.md`)
+    3. Promotion Gate (`verified_baseline` / `blind_unlocked` require Repeat PASS + Sceptic with
+       `Falsification Boundary` + `PI_APPROVED` concepts + `PI_BRIEF` promotion sign-off)
+  - Prints a concise Mainline Lineage view separating living nodes from superseded/dead history
+  - Supports `--strict-gates` (exit 1 on any `SHORT` violation) for CI / optional `pre-commit` hooks
   - Re-triggers periodic `Scout` whenever >= 2 new completed units land after the latest Scout
 """
 
@@ -188,6 +195,14 @@ def auto_detect_backlog(work_dir: Path, repo_root: Path) -> Path:
     return work_dir / "BACKLOG.md"
 
 
+def auto_detect_concepts(work_dir: Path, repo_root: Path) -> Path:
+    for base in (work_dir, repo_root):
+        p = base / "CONCEPTS.md"
+        if p.is_file():
+            return p
+    return work_dir / "CONCEPTS.md"
+
+
 def _detect_role(text: str) -> str:
     t = text.lower()
     if "release-sceptic" in t or "release_sceptic" in t:
@@ -214,18 +229,127 @@ VERDICT_PATTERNS = (
 )
 
 
+PLACEHOLDER_VALUES = {"", "tbd", "todo", "n/a", "na", "none", "not applicable", "pending", "placeholder", "-", "..."}
+PLACEHOLDER_PREFIX_RE = re.compile(
+    r"^(?:tbd|todo|n/?a|none|not\s+applicable|pending|placeholder)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_concept_id(raw: str) -> str:
+    """Strip outer Markdown formatting while preserving internal snake_case underscores."""
+    s = raw.strip()
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in ("`", "*", "_"):
+        s = s[1:-1].strip()
+    return re.sub(r"[`*]", "", s).strip().lower()
+
+
+def extract_unit_ids(text: str, unit_regex: str) -> list[str]:
+    """Boundary-safe unit ID extraction (rejects false hits like aws01, news02, exp100)."""
+    pattern = rf"(?<![a-z0-9])({unit_regex})(?![0-9])"
+    seen: list[str] = []
+    for m in re.finditer(pattern, text, re.IGNORECASE):
+        uid = m.group(1).lower()
+        if uid not in seen:
+            seen.append(uid)
+    return seen
+
+
+def is_blind_unlocked(val: Any) -> bool:
+    """Return True only for non-negated unlocked blind_eval_status values."""
+    if not isinstance(val, str):
+        return False
+    s = val.strip().lower()
+    if not s or re.search(r"\b(?:not|never|un|non)[_\-\s]*unlocked\b", s):
+        return False
+    return bool(re.match(r"^(?:blind[_\-\s]*)?unlocked\b", s))
+
+
+def _is_substantive_boundary_text(text: str) -> bool:
+    cleaned = re.sub(r"^[-*+•\d.\s]+", "", text).strip()
+    if not cleaned or re.fullmatch(r"[:|\-\s]+", cleaned):
+        return False
+    cleaned = re.sub(r"[`*]", "", cleaned).strip()
+    # Strip template prompt labels such as "What would flip this verdict to DISPUTED: ..."
+    label_m = re.match(
+        r"^(?:what\s+would\s+flip[^:]*|(?:falsification|counterfactual)\s+(?:boundar(?:y|ies)|conditions?))\s*:\s*(.*)$",
+        cleaned,
+        re.IGNORECASE,
+    )
+    if label_m:
+        cleaned = label_m.group(1).strip()
+    low = cleaned.strip("_").strip().lower()
+    if low in PLACEHOLDER_VALUES or PLACEHOLDER_PREFIX_RE.match(low):
+        return False
+    return len(low) >= 5 and bool(re.search(r"[a-z0-9]", low))
+
+
+def has_falsification_boundary(full_text: str) -> bool:
+    """Return True if a Sceptic report contains a substantive Falsification/Counterfactual Boundary."""
+    text_no_comments = re.sub(r"<!--.*?-->", "", full_text, flags=re.DOTALL)
+    lines = text_no_comments.splitlines()
+    for idx, line in enumerate(lines):
+        # Inline field form: **Falsification Boundary**: <concrete text> (colon inside or outside bold)
+        inline_m = re.search(
+            r"\*\*(?:Falsification|Counterfactual)\s+(?:Boundar(?:y|ies)|Conditions?):?\*\*\s*:?\s*(.+)",
+            line,
+            re.IGNORECASE,
+        )
+        if inline_m and _is_substantive_boundary_text(inline_m.group(1)):
+            return True
+
+        # Heading form: ## Falsification Boundary / Boundaries ... followed by non-empty content
+        head_m = re.match(
+            r"^\s*(#{1,6})\s+.*(?:falsification|counterfactual)\s+(?:boundar(?:y|ies)|conditions?)",
+            line,
+            re.IGNORECASE,
+        )
+        if head_m:
+            h_level = len(head_m.group(1))
+            for nxt in lines[idx + 1 : idx + 30]:
+                stripped = nxt.strip()
+                if not stripped or stripped.startswith(">"):
+                    continue
+                sub_m = re.match(r"^\s*(#{1,6})\s+", stripped)
+                if sub_m:
+                    if len(sub_m.group(1)) <= h_level:
+                        break
+                    continue
+                if _is_substantive_boundary_text(stripped):
+                    return True
+    return False
+
+
+def _collect_header_field_value(lines: list[str], idx: int, inline_after_colon: str) -> str:
+    """Return inline value plus any immediate indented bullet continuation lines when inline is empty."""
+    val = inline_after_colon.strip()
+    if val:
+        return val
+    parts: list[str] = []
+    for nxt in lines[idx + 1 : idx + 12]:
+        if re.match(r"^\s{2,}[-*+]\s+", nxt):
+            parts.append(nxt.strip())
+        elif not nxt.strip():
+            if parts:
+                break
+        else:
+            break
+    return " ".join(parts)
+
+
 def parse_report_header(md_path: Path, unit_regex: str) -> dict[str, Any]:
-    """Parse Role, Targets, and Verdict from top 30 lines of an audit/sceptic/scout report."""
+    """Parse Role, Targets, Verdict, and (for Sceptics) Falsification Boundary from a report."""
     try:
-        head_lines = md_path.read_text(encoding="utf-8", errors="replace").splitlines()[:30]
+        full_text = md_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        head_lines = []
+        full_text = ""
+    head_lines = full_text.splitlines()[:30]
     head_text = "\n".join(head_lines)
     name_lower = md_path.name.lower()
 
     # Role detection (explicit header first, filename fallback only if header missing/unknown)
     role_m = re.search(
-        r"\*\*(?:Role|Agent|Auditor)\*\*\s*:\s*`?([a-zA-Z0-9_\-\s]+)`?",
+        r"\*\*(?:Role|Agent|Auditor):?\*\*\s*:?\s*`?([a-zA-Z0-9_\-\s]+)`?",
         head_text,
         re.IGNORECASE,
     )
@@ -233,21 +357,24 @@ def parse_report_header(md_path: Path, unit_regex: str) -> dict[str, Any]:
     if role == "unknown":
         role = _detect_role(name_lower)
 
-    # Verdict detection (leading token match first, then word-boundary fallback)
+    # Verdict detection (leading token match first, then word-boundary fallback with negation guard)
     verdict = None
     verdict_m = re.search(
-        r"\*\*(?:Overall\s+|Final\s+|Audit\s+)?Verdict\*\*\s*:\s*(.+)",
+        r"\*\*(?:Overall\s+|Final\s+|Audit\s+)?Verdict:?\*\*\s*:?\s*(.+)",
         head_text,
         re.IGNORECASE,
     )
     if verdict_m:
         raw_v = verdict_m.group(1).strip()
+        negated_pass = bool(re.search(r"\bNOT\s+(?:PASS|SURVIVED)\b", raw_v, re.IGNORECASE))
         for canonical, pat in VERDICT_PATTERNS:
             if re.match(rf"^[\s`*_\[(\"'~]*({pat})\b", raw_v, re.IGNORECASE):
                 verdict = canonical
                 break
         if verdict is None:
             for canonical, pat in VERDICT_PATTERNS:
+                if negated_pass and canonical in ("PASS", "PASS-WITH-CAVEAT", "SURVIVED"):
+                    continue
                 if re.search(rf"\b({pat})\b", raw_v, re.IGNORECASE):
                     verdict = canonical
                     break
@@ -262,23 +389,30 @@ def parse_report_header(md_path: Path, unit_regex: str) -> dict[str, Any]:
         elif has_surv:
             verdict = "SURVIVED"
 
-    # Target unit extraction (header Targets lines + filename)
+    # Target unit extraction (header Targets lines + filename, boundary-safe)
     targets: set[str] = set()
-    for line in head_lines:
-        if re.search(
-            r"\*\*(?:Targets?(?:\s+Under\s+Attack|\s+Scope|\s+Experiment)?|Audited\s+Artifact)\*\*",
+    for idx, line in enumerate(head_lines):
+        tm = re.search(
+            r"\*\*(?:Targets?(?:\s+Under\s+Attack|\s+Scope|\s+Experiment)?|Audited\s+Artifact):?\*\*\s*:?(.*)$",
             line,
             re.IGNORECASE,
-        ):
-            for hit in re.findall(unit_regex, line, re.IGNORECASE):
-                targets.add(hit.lower())
-    for hit in re.findall(unit_regex, name_lower, re.IGNORECASE):
-        targets.add(hit.lower())
+        )
+        if tm:
+            val_text = _collect_header_field_value(head_lines, idx, tm.group(1))
+            for hit in extract_unit_ids(val_text, unit_regex):
+                targets.add(hit)
+    for hit in extract_unit_ids(name_lower, unit_regex):
+        targets.add(hit)
 
     return {
         "role": role,
         "targets": sorted(targets),
         "verdict": verdict,
+        "has_falsification_boundary": (
+            has_falsification_boundary(full_text)
+            if role in ("sceptic", "val-sceptic", "release-sceptic")
+            else False
+        ),
     }
 
 
@@ -295,6 +429,8 @@ def scan_audit_reports(
 
     for adir in audit_dirs:
         for md in sorted(adir.glob("*.md")):
+            if md.name.lower().startswith("pi_brief"):
+                continue
             info = parse_report_header(md, unit_regex)
             rel = str(md.relative_to(work_dir))
             try:
@@ -311,6 +447,7 @@ def scan_audit_reports(
                 "role": info["role"],
                 "verdict": info["verdict"],
                 "targets": info["targets"],
+                "has_falsification_boundary": info["has_falsification_boundary"],
                 "git_ts": git_ts,
                 "effective_ts": git_ts if git_ts is not None else mtime_ts,
             }
@@ -421,6 +558,21 @@ def inspect_unit(
     else:
         lifecycle = "IN_PROGRESS"
 
+    raw_concepts = meta.get("concepts_used")
+    concepts_used: list[str] = []
+    if isinstance(raw_concepts, list):
+        raw_items = [c for c in raw_concepts if isinstance(c, str)]
+    elif isinstance(raw_concepts, str):
+        raw_items = [part for part in raw_concepts.split(",")]
+    else:
+        raw_items = []
+    seen_concepts: set[str] = set()
+    for c in raw_items:
+        norm = normalize_concept_id(c)
+        if norm and norm not in seen_concepts:
+            seen_concepts.add(norm)
+            concepts_used.append(norm)
+
     return {
         "unit_key": unit_key,
         "dir_name": unit_dir.name,
@@ -443,6 +595,7 @@ def inspect_unit(
             "supersedes": meta.get("supersedes"),
             "blind_eval_status": meta.get("blind_eval_status"),
             "lifecycle_status": explicit_status or None,
+            "concepts_used": concepts_used,
             "has_headline_split": has_headline_split,
         },
         "result_error": result_error,
@@ -456,13 +609,17 @@ def inspect_unit(
 def apply_supersedes_and_staleness(repo_root: Path, units: list[dict[str, Any]]) -> None:
     by_key = {u["unit_key"]: u for u in units}
 
-    # 1. Propagate `supersedes`
+    # 1. Propagate `supersedes` (ignore self-supersedes and dead/failed/incomplete superseders)
     for u in units:
+        if u["lifecycle"] in ("IN_PROGRESS", "REPEAT_FAIL", "CLOSED_STOPLOSS"):
+            continue
         sup = u["meta"].get("supersedes")
         sup_list = sup if isinstance(sup, list) else ([sup] if isinstance(sup, str) and sup.strip() else [])
         for target_raw in sup_list:
+            if not isinstance(target_raw, str):
+                continue
             tkey = target_raw.strip().lower()
-            if tkey in by_key:
+            if tkey in by_key and tkey != u["unit_key"]:
                 by_key[tkey]["superseded_by"].append(u["unit_key"])
 
     # 2. Check upstream staleness strictly against code/config/metrics commits (`artifact_sha`)
@@ -569,20 +726,380 @@ def parse_backlog(path: Path) -> dict[str, Any]:
     }
 
 
+CONCEPT_HEADER_NAMES = {"concept id", "concept", "id", "method", "method id"}
+CONCEPT_STATUS_PATTERNS = (
+    ("REJECTED", r"(?:REJECTED|RETIRED)"),
+    ("PENDING_PI", r"PENDING(?:[_\-\s]PI)?"),
+    ("PI_APPROVED", r"PI[_\-\s]APPROVED"),
+)
+
+
+def _parse_concept_status(raw_cell: str) -> str:
+    raw = raw_cell.strip()
+    if re.search(r"\b(?:NOT|UN|DIS)[\s_\-]*PI[_\-\s]*APPROVED\b", raw, re.IGNORECASE):
+        if re.search(r"\b(?:REJECTED|RETIRED)\b", raw, re.IGNORECASE):
+            return "REJECTED"
+        if re.search(r"\bPENDING(?:[_\-\s]PI)?\b", raw, re.IGNORECASE):
+            return "PENDING_PI"
+        return "UNKNOWN"
+    for canonical, pat in CONCEPT_STATUS_PATTERNS:
+        if re.match(rf"^[\s`*_\[(\"'~]*({pat})\b", raw, re.IGNORECASE):
+            return canonical
+    # Fail-closed fallback order: REJECTED -> PENDING_PI -> PI_APPROVED
+    for canonical, pat in CONCEPT_STATUS_PATTERNS:
+        if re.search(rf"\b({pat})\b", raw, re.IGNORECASE):
+            return canonical
+    return "UNKNOWN"
+
+
+def parse_concepts(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {
+            "exists": False,
+            "path": str(path),
+            "approved": [],
+            "pending": [],
+            "rejected": [],
+            "unknown": [],
+            "by_id": {},
+        }
+    text = path.read_text(encoding="utf-8", errors="replace")
+    by_id: dict[str, str] = {}
+    in_fence = False
+    in_concept_table = False
+    status_col_idx = -1
+
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+            in_concept_table = False
+            continue
+        if in_fence:
+            continue
+        if not s.startswith("|") or s.count("|") < 3:
+            in_concept_table = False
+            continue
+        cols = [c.strip() for c in s.strip("|").split("|")]
+        if not cols:
+            continue
+        if all(re.fullmatch(r"[:\-\s]+", c or "-") for c in cols):
+            continue
+
+        first_norm = normalize_concept_id(cols[0])
+        if first_norm in CONCEPT_HEADER_NAMES:
+            in_concept_table = True
+            status_col_idx = -1
+            for idx, col in enumerate(cols):
+                if normalize_concept_id(col) == "status":
+                    status_col_idx = idx
+                    break
+            continue
+
+        if not in_concept_table or not first_norm:
+            continue
+        cell = cols[status_col_idx] if (0 <= status_col_idx < len(cols)) else cols[-1]
+        by_id[first_norm] = _parse_concept_status(cell)
+
+    return {
+        "exists": True,
+        "path": str(path),
+        "approved": sorted(k for k, v in by_id.items() if v == "PI_APPROVED"),
+        "pending": sorted(k for k, v in by_id.items() if v == "PENDING_PI"),
+        "rejected": sorted(k for k, v in by_id.items() if v == "REJECTED"),
+        "unknown": sorted(k for k, v in by_id.items() if v == "UNKNOWN"),
+        "by_id": by_id,
+    }
+
+
+SIGN_OFF_LEADING_PATTERNS = (
+    ("PENDING_PI", r"PENDING[_\-\s]PI"),
+    ("HOLD", r"HOLD"),
+    ("REDIRECT", r"REDIRECT(?:ED)?"),
+    ("APPROVED", r"APPROVED"),
+)
+SIGN_OFF_FALLBACK_FAIL_CLOSED = (
+    ("PENDING_PI", r"PENDING[_\-\s]PI"),
+    ("HOLD", r"HOLD"),
+    ("REDIRECT", r"REDIRECT(?:ED)?"),
+)
+
+
+def _strip_commentary(value: str) -> str:
+    """Strip parenthetical commentary and trailing clauses after ';' or '—' / '--'."""
+    no_parens = re.sub(r"\([^)]*\)", " ", value)
+    primary = re.split(r"[;—]|--", no_parens, maxsplit=1)[0]
+    return primary.strip()
+
+
+def _extract_wave_num(wave: str | None, filename: str) -> int | None:
+    for src in (wave or "", filename):
+        m = re.search(r"wave[_\-\s]*(\d+)", src, re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+    if wave:
+        m2 = re.search(r"\b(\d+)\b", wave)
+        if m2:
+            return int(m2.group(1))
+    return None
+
+
+def parse_pi_brief(repo_root: Path, work_dir: Path, md_path: Path, unit_regex: str) -> dict[str, Any]:
+    try:
+        head_lines = md_path.read_text(encoding="utf-8", errors="replace").splitlines()[:30]
+    except OSError:
+        head_lines = []
+    head_text = "\n".join(head_lines)
+
+    wave_m = re.search(r"\*\*Wave:?\*\*\s*:?\s*`?([^`\n]+)`?", head_text, re.IGNORECASE)
+    wave = wave_m.group(1).strip() if wave_m else None
+    wave_num = _extract_wave_num(wave, md_path.name)
+
+    reviewed: set[str] = set()
+    approved_promotions: set[str] = set()
+    for idx, line in enumerate(head_lines):
+        rm = re.search(r"\*\*Reviewed\s+Units?:?\*\*\s*:?(.*)$", line, re.IGNORECASE)
+        if rm:
+            raw_val = _collect_header_field_value(head_lines, idx, rm.group(1))
+            cleaned_val = _strip_commentary(raw_val)
+            if not re.match(r"^(?:none|n/?a|-)\b", cleaned_val, re.IGNORECASE):
+                for hit in extract_unit_ids(cleaned_val, unit_regex):
+                    reviewed.add(hit)
+        pm = re.search(
+            r"\*\*(?:(?:Promotions?(?:\s*[/&]\s*Unlocks?)?|Unlocks?)\s+Approved|Approved\s+Promotions?(?:\s*[/&]\s*Unlocks?)?):?\*\*\s*:?(.*)$",
+            line,
+            re.IGNORECASE,
+        )
+        if pm:
+            raw_val = _collect_header_field_value(head_lines, idx, pm.group(1))
+            cleaned_val = _strip_commentary(raw_val)
+            if not re.match(r"^(?:none|n/?a|-)\b", cleaned_val, re.IGNORECASE):
+                for hit in extract_unit_ids(cleaned_val, unit_regex):
+                    approved_promotions.add(hit)
+
+    sign_off = None
+    so_m = re.search(r"\*\*PI\s+Sign[- ]?off:?\*\*\s*:?\s*(.+)", head_text, re.IGNORECASE)
+    if so_m:
+        raw_so = so_m.group(1).strip()
+        if re.search(r"\b(?:NOT|UN|DIS)[\s_\-]*APPROVED\b|\bREJECTED\b", raw_so, re.IGNORECASE):
+            sign_off = "HOLD" if re.search(r"\bHOLD\b", raw_so, re.IGNORECASE) else None
+        else:
+            for canonical, pat in SIGN_OFF_LEADING_PATTERNS:
+                if re.match(rf"^[\s`*_\[(\"'~]*({pat})\b", raw_so, re.IGNORECASE):
+                    sign_off = canonical
+                    break
+            if sign_off is None:
+                # Fail-closed fallback: never promote prose mentions of "APPROVED" (e.g. "HOLD until APPROVED")
+                for canonical, pat in SIGN_OFF_FALLBACK_FAIL_CLOSED:
+                    if re.search(rf"\b({pat})\b", raw_so, re.IGNORECASE):
+                        sign_off = canonical
+                        break
+
+    try:
+        rel = str(md_path.relative_to(work_dir))
+    except ValueError:
+        try:
+            rel = str(md_path.relative_to(repo_root))
+        except ValueError:
+            rel = str(md_path)
+
+    try:
+        repo_rel = str(md_path.relative_to(repo_root))
+        git_ts = get_commit_timestamp(repo_root, repo_rel, is_path=True)
+    except ValueError:
+        git_ts = None
+
+    try:
+        mtime_ts = int(md_path.stat().st_mtime)
+    except OSError:
+        mtime_ts = 0
+
+    return {
+        "path": rel,
+        "wave": wave,
+        "wave_num": wave_num,
+        "reviewed_units": sorted(reviewed),
+        "approved_promotions": sorted(approved_promotions),
+        "sign_off": sign_off,
+        "git_ts": git_ts,
+        "effective_ts": git_ts if git_ts is not None else mtime_ts,
+    }
+
+
+def scan_pi_briefs(
+    repo_root: Path,
+    work_dir: Path,
+    unit_regex: str,
+    explicit_paths: list[Path] | None = None,
+) -> list[dict[str, Any]]:
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                candidates.append(p)
+
+    if explicit_paths:
+        for ep in explicit_paths:
+            _add(ep)
+    else:
+        search_dirs = [work_dir, repo_root]
+        search_dirs.extend(p for p in sorted(work_dir.glob("audit*")) if p.is_dir())
+        if (work_dir / "reviews").is_dir():
+            search_dirs.append(work_dir / "reviews")
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            for p in sorted(d.iterdir()):
+                if p.is_file() and p.suffix.lower() == ".md" and p.name.lower().startswith("pi_brief"):
+                    _add(p)
+
+    briefs = [parse_pi_brief(repo_root, work_dir, p, unit_regex) for p in candidates]
+    briefs.sort(
+        key=lambda b: (
+            b["wave_num"] if b["wave_num"] is not None else -1,
+            b["effective_ts"],
+            b["path"],
+        )
+    )
+    return briefs
+
+
+def build_lineage(units: list[dict[str, Any]]) -> dict[str, Any]:
+    living: list[dict[str, Any]] = []
+    superseded: list[dict[str, Any]] = []
+    closed_or_archived: list[dict[str, Any]] = []
+    all_parents_by_key: dict[str, list[str]] = {}
+    superseded_keys: set[str] = set()
+
+    for u in units:
+        raw_deps = u["meta"].get("depends_on")
+        dep_list = raw_deps if isinstance(raw_deps, list) else []
+        parents = [
+            dep.split("@", 1)[0].strip().lower()
+            for dep in dep_list
+            if isinstance(dep, str) and dep.strip()
+        ]
+        all_parents_by_key[u["unit_key"]] = parents
+
+        if u["lifecycle"] in ("ARCHIVED", "CLOSED_STOPLOSS"):
+            closed_or_archived.append({"unit_key": u["unit_key"], "lifecycle": u["lifecycle"]})
+        elif u["superseded_by"]:
+            superseded.append({"unit_key": u["unit_key"], "superseded_by": u["superseded_by"]})
+            superseded_keys.add(u["unit_key"])
+        else:
+            living.append(
+                {
+                    "unit_key": u["unit_key"],
+                    "lifecycle": u["lifecycle"],
+                    "parents": parents,
+                }
+            )
+
+    living_by_key = {n["unit_key"]: n for n in living}
+    traversable = set(living_by_key) | superseded_keys
+
+    # Mark living nodes reachable as ancestors of another living node (even through superseded hops)
+    def _living_ancestors(start_key: str) -> set[str]:
+        found: set[str] = set()
+        stack = list(all_parents_by_key.get(start_key, []))
+        seen: set[str] = {start_key}
+        while stack:
+            p = stack.pop()
+            if p in seen or p not in traversable:
+                continue
+            seen.add(p)
+            if p in living_by_key:
+                found.add(p)
+            stack.extend(all_parents_by_key.get(p, []))
+        return found
+
+    referenced_living: set[str] = set()
+    for n in living:
+        referenced_living.update(_living_ancestors(n["unit_key"]))
+
+    chains: list[str] = []
+    emitted_living: set[str] = set()
+    frontiers = [n for n in living if n["unit_key"] not in referenced_living]
+
+    def _label(k: str) -> str:
+        return f"{k}(superseded)" if k in superseded_keys else k
+
+    def _trace(key: str, visited: set[str]) -> tuple[list[str], list[str]]:
+        if key in visited:
+            return [f"{_label(key)}(cycle)"], []
+        if key not in traversable:
+            return [key], []
+        if key in living_by_key:
+            emitted_living.add(key)
+        vis2 = visited | {key}
+        t_parents = [p for p in all_parents_by_key.get(key, []) if p in traversable]
+        if not t_parents:
+            return [_label(key)], []
+        primary, extra_branches = _trace(t_parents[0], vis2)
+        secondary = t_parents[1:]
+        if secondary:
+            for sp in secondary:
+                sp_path, sp_extra = _trace(sp, vis2)
+                if len(sp_path) > 1:
+                    extra_branches.append(f"{' -> '.join(sp_path)} [branch -> {key}]")
+                extra_branches.extend(sp_extra)
+            extra_str = ",".join(_label(sp) for sp in secondary)
+            return [*primary, f"{_label(key)}(+{extra_str})"], extra_branches
+        return [*primary, _label(key)], extra_branches
+
+    for f in frontiers:
+        path, extra_branches = _trace(f["unit_key"], set())
+        chains.append(f"{' -> '.join(path)} [{f['lifecycle']}]")
+        chains.extend(extra_branches)
+
+    # Emit any living nodes caught in dependency cycles (never reached by acyclic frontiers)
+    for n in living:
+        if n["unit_key"] not in emitted_living:
+            path, extra_branches = _trace(n["unit_key"], set())
+            chains.append(f"{' -> '.join(path)} [{n['lifecycle']}, CYCLE]")
+            chains.extend(extra_branches)
+
+    return {
+        "mainline_nodes": living,
+        "mainline_chains": chains,
+        "superseded": superseded,
+        "closed_or_archived": closed_or_archived,
+    }
+
+
 def build_needs(
     units: list[dict[str, Any]],
     backlog: dict[str, Any],
     scout_reports: list[dict[str, Any]],
+    concepts: dict[str, Any] | None = None,
+    pi_briefs: list[dict[str, Any]] | None = None,
+    brief_every: int = 2,
+    global_sceptics: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     needs: list[dict[str, Any]] = []
     active_units = [u for u in units if u["lifecycle"] != "ARCHIVED"]
+    concepts = concepts or {
+        "exists": False,
+        "path": "",
+        "approved": [],
+        "pending": [],
+        "rejected": [],
+        "unknown": [],
+        "by_id": {},
+    }
+    pi_briefs = pi_briefs or []
+    global_sceptics = global_sceptics or []
 
     corrupt_results = [f"{u['unit_key']} ({u['result_error']})" for u in active_units if u["result_error"]]
     if corrupt_results:
         needs.append(
             {
                 "level": "SHORT",
-                "role": "explorer",
+                "role": "explorer (corrupt-json)",
                 "reason": f"{len(corrupt_results)} unit(s) have invalid/unparseable result JSON.",
                 "items": corrupt_results,
             }
@@ -621,25 +1138,213 @@ def build_needs(
             }
         )
 
-    # Check blind-unlocked units missing release-sceptic
-    missing_release_sceptic = [
-        u["unit_key"]
-        for u in active_units
-        if not u["superseded_by"]
-        and u["lifecycle"] not in ("IN_PROGRESS", "CLOSED_STOPLOSS")
-        and isinstance(u["meta"].get("blind_eval_status"), str)
-        and "unlocked" in u["meta"]["blind_eval_status"].lower()
-        and not any(a["role"] in ("release-sceptic", "sceptic") for a in u["sceptic_audits"])
-    ]
-    if missing_release_sceptic:
+    # Gate 2: Complexity / Concept Approval Gate (CONCEPTS.md)
+    # Deduplicated: unapproved concepts USED by living units -> SHORT; unused PENDING_PI proposals -> WANTED
+    used_unapproved: dict[str, list[str]] = {}
+    for u in active_units:
+        if u["superseded_by"] or u["lifecycle"] == "CLOSED_STOPLOSS":
+            continue
+        for c in u["meta"].get("concepts_used") or []:
+            status = concepts["by_id"].get(c, "UNLISTED")
+            if status != "PI_APPROVED":
+                used_unapproved.setdefault(c, []).append(u["unit_key"])
+
+    if used_unapproved:
+        concept_items = [
+            f"{c} ({concepts['by_id'].get(c, 'UNLISTED')}; used by {', '.join(sorted(set(ukeys)))})"
+            for c, ukeys in sorted(used_unapproved.items())
+        ]
         needs.append(
             {
                 "level": "SHORT",
-                "role": "release-sceptic",
-                "reason": f"{len(missing_release_sceptic)} blind-unlocked unit(s) lack a Tier-2 release-Sceptic report.",
-                "items": missing_release_sceptic,
+                "role": "pi / coordinator (concept-gate)",
+                "reason": (
+                    f"{len(concept_items)} concept(s) used by living unit(s) lack PI_APPROVED status in CONCEPTS.md; "
+                    "deliver a 4-line plain-language primer and get PI approval before heavy compute or promotion."
+                ),
+                "items": concept_items,
             }
         )
+
+    unused_pending_concepts = [
+        f"{c} (PENDING_PI in CONCEPTS.md)"
+        for c in concepts.get("pending", [])
+        if c not in used_unapproved
+    ]
+    if unused_pending_concepts:
+        needs.append(
+            {
+                "level": "WANTED",
+                "role": "pi (concept-approval)",
+                "reason": (
+                    f"{len(unused_pending_concepts)} proposed concept(s) in CONCEPTS.md are awaiting PI review "
+                    "before heavy compute."
+                ),
+                "items": unused_pending_concepts,
+            }
+        )
+
+    # Sceptic Falsification Boundary check (no hollow SURVIVED verdicts; covers unit & _global reports)
+    missing_boundary = [
+        f"{u['unit_key']} ({u['sceptic_audits'][-1]['path']})"
+        for u in active_units
+        if not u["superseded_by"]
+        and u["lifecycle"] not in ("IN_PROGRESS", "CLOSED_STOPLOSS")
+        and u["sceptic_audits"]
+        and u["sceptic_audits"][-1].get("verdict") in ("SURVIVED", "PARTIAL_DISPUTED", "DISPUTED")
+        and not u["sceptic_audits"][-1].get("has_falsification_boundary")
+    ]
+    for gs in global_sceptics:
+        if gs.get("verdict") in ("SURVIVED", "PARTIAL_DISPUTED", "DISPUTED") and not gs.get(
+            "has_falsification_boundary"
+        ):
+            missing_boundary.append(f"_global ({gs['path']})")
+    if missing_boundary:
+        needs.append(
+            {
+                "level": "SHORT",
+                "role": "sceptic (falsification-boundary)",
+                "reason": (
+                    f"{len(missing_boundary)} Sceptic report(s) omit a concrete Falsification Boundary "
+                    "(what regime/test would flip the verdict to DISPUTED)."
+                ),
+                "items": missing_boundary,
+            }
+        )
+
+    # Gate 3: Promotion / Blind-Unlock Gate (Repeat PASS + Sceptic SURVIVED w/ boundary + PI concepts + PI sign-off)
+    pi_approved_promotions: set[str] = set()
+    for b in pi_briefs:
+        if b.get("sign_off") == "APPROVED":
+            pi_approved_promotions.update(b.get("approved_promotions") or [])
+
+    promotion_violations: list[str] = []
+    for u in active_units:
+        is_promoted = u["lifecycle"] == "VERIFIED_BASELINE"
+        blind_unlocked = is_blind_unlocked(u["meta"].get("blind_eval_status"))
+        if not (is_promoted or blind_unlocked):
+            continue
+        if not blind_unlocked and (u["superseded_by"] or u["lifecycle"] in ("IN_PROGRESS", "CLOSED_STOPLOSS")):
+            continue
+        if blind_unlocked and (u["superseded_by"] or u["lifecycle"] == "CLOSED_STOPLOSS"):
+            # Historical superseded/closed blind runs are exempt unless also promoted
+            if not is_promoted:
+                continue
+
+        missing: list[str] = []
+        if u["lifecycle"] == "IN_PROGRESS":
+            missing.append("completed unit (still IN_PROGRESS)")
+        latest_rep = u["repeat_audits"][-1] if u["repeat_audits"] else None
+        if not latest_rep or latest_rep.get("verdict") not in ("PASS", "PASS-WITH-CAVEAT"):
+            missing.append("repeat-auditor PASS")
+
+        if blind_unlocked:
+            rel_audits = [a for a in u["sceptic_audits"] if a["role"] in ("release-sceptic", "sceptic")]
+            if not rel_audits:
+                missing.append("release-sceptic SURVIVED")
+            else:
+                latest_rel = rel_audits[-1]
+                if latest_rel.get("verdict") != "SURVIVED":
+                    missing.append(
+                        f"release-sceptic SURVIVED (got {latest_rel.get('verdict') or 'MISSING'})"
+                    )
+                if not latest_rel.get("has_falsification_boundary"):
+                    missing.append("release-sceptic Falsification Boundary")
+        else:
+            latest_scep = u["sceptic_audits"][-1] if u["sceptic_audits"] else None
+            if not latest_scep:
+                missing.append("sceptic SURVIVED")
+            else:
+                if latest_scep.get("verdict") != "SURVIVED":
+                    missing.append(
+                        f"sceptic SURVIVED (got {latest_scep.get('verdict') or 'MISSING'})"
+                    )
+                if not latest_scep.get("has_falsification_boundary"):
+                    missing.append("sceptic Falsification Boundary")
+
+        bad_concepts = [
+            c for c in (u["meta"].get("concepts_used") or []) if concepts["by_id"].get(c) != "PI_APPROVED"
+        ]
+        if bad_concepts:
+            missing.append(f"PI_APPROVED concepts ({', '.join(bad_concepts)})")
+        if u["unit_key"] not in pi_approved_promotions:
+            missing.append("PI_BRIEF promotion sign-off")
+
+        if missing:
+            promotion_violations.append(f"{u['unit_key']} (missing: {', '.join(missing)})")
+
+    if promotion_violations:
+        needs.append(
+            {
+                "level": "SHORT",
+                "role": "pi / coordinator (promotion-gate)",
+                "reason": (
+                    f"{len(promotion_violations)} promoted or blind-unlocked unit(s) failed Gate 3 "
+                    "prerequisites (Repeat PASS + Sceptic SURVIVED w/ boundary + PI concepts + PI sign-off)."
+                ),
+                "items": promotion_violations,
+            }
+        )
+
+    # Gate 1: Pace Gate (PI_BRIEF sign-off every N audited completed living units; --brief-every 0 disables)
+    if brief_every > 0:
+        signed_briefs = [b for b in pi_briefs if b.get("sign_off") in ("APPROVED", "REDIRECT")]
+        max_signed_wave = max(
+            (b["wave_num"] for b in signed_briefs if b["wave_num"] is not None),
+            default=None,
+        )
+        pending_briefs = [
+            b
+            for b in pi_briefs
+            if b.get("sign_off") not in ("APPROVED", "REDIRECT")
+            and not (
+                b["wave_num"] is not None
+                and max_signed_wave is not None
+                and b["wave_num"] < max_signed_wave
+            )
+        ]
+        if pending_briefs:
+            needs.append(
+                {
+                    "level": "SHORT",
+                    "role": "coordinator / pi (pace-gate)",
+                    "reason": (
+                        f"{len(pending_briefs)} PI brief(s) awaiting PI sign-off; "
+                        "hold a 5-min PI Review Meeting before advancing."
+                    ),
+                    "items": [f"{b['path']} ({b.get('sign_off') or 'MISSING'})" for b in pending_briefs],
+                }
+            )
+        else:
+            settled_living = [
+                u
+                for u in active_units
+                if not u["superseded_by"]
+                and u["lifecycle"] not in ("IN_PROGRESS", "UNCHECKED", "REPEAT_FAIL", "CLOSED_STOPLOSS")
+            ]
+
+            def _is_briefed(u: dict[str, Any]) -> bool:
+                for b in signed_briefs:
+                    if b["reviewed_units"]:
+                        if u["unit_key"] in b["reviewed_units"]:
+                            return True
+                    elif u["last_ts"] is not None and u["last_ts"] <= b["effective_ts"]:
+                        return True
+                return False
+
+            unbriefed = [u["unit_key"] for u in settled_living if not _is_briefed(u)]
+            if len(unbriefed) >= brief_every:
+                needs.append(
+                    {
+                        "level": "SHORT",
+                        "role": "coordinator / pi (pace-gate)",
+                        "reason": (
+                            f"{len(unbriefed)} audited living unit(s) landed since last PI sign-off "
+                            f"(cap={brief_every}); create PI_BRIEF_waveXX.md and hold a 5-min PI Review Meeting."
+                        ),
+                        "items": unbriefed,
+                    }
+                )
 
     # Active DISPUTED / PARTIAL_DISPUTED (exclude superseded, verified_baseline, and closed_stoploss)
     disputed = [
@@ -685,9 +1390,11 @@ def build_needs(
     latest_sceptic_ts = max(all_sceptic_ts) if all_sceptic_ts else None
     depended_by_downstream: set[str] = set()
     for u in active_units:
-        for dep in u["meta"].get("depends_on") or []:
-            if isinstance(dep, str):
-                depended_by_downstream.add(dep.split("@", 1)[0].strip().lower())
+        raw_deps = u["meta"].get("depends_on")
+        if isinstance(raw_deps, list):
+            for dep in raw_deps:
+                if isinstance(dep, str):
+                    depended_by_downstream.add(dep.split("@", 1)[0].strip().lower())
 
     need_sceptic = [
         u["unit_key"]
@@ -835,8 +1542,25 @@ def print_human(payload: dict[str, Any]) -> None:
         if u["result_error"]:
             print(f"        -> JSON ERROR: {u['result_error']}")
 
+    lin = payload.get("lineage") or {}
+    print("\n1b. MAINLINE LINEAGE (PI Focus View)")
+    chains = lin.get("mainline_chains") or []
+    if chains:
+        for ch in chains:
+            print(f"  * LIVING    : {ch}")
+    else:
+        print("  * LIVING    : (none)")
+    sup_list = lin.get("superseded") or []
+    if sup_list:
+        sup_str = ", ".join(f"{s['unit_key']} (by {'/'.join(s['superseded_by'])})" for s in sup_list)
+        print(f"  - SUPERSEDED (skip): {sup_str}")
+    closed_list = lin.get("closed_or_archived") or []
+    if closed_list:
+        cl_str = ", ".join(f"{c['unit_key']} ({c['lifecycle']})" for c in closed_list)
+        print(f"  - CLOSED/ARCHIVED (skip): {cl_str}")
+
     bl = payload["backlog"]
-    print("\n2. BACKLOG SUMMARY")
+    print("\n2. BACKLOG & PI GATES SUMMARY")
     if not bl["exists"]:
         print(f"  [MISSING] {bl['path']}")
     else:
@@ -846,6 +1570,24 @@ def print_human(payload: dict[str, Any]) -> None:
             f"Dead Ends: {bl['dead_ends']} | Resolved/Dropped: {bl['resolved_rows']}"
         )
         print(f"  Scout reports logged: {len(payload['scout_reports'])}")
+    con = payload.get("concepts") or {}
+    if con.get("exists"):
+        unk_str = f" | {len(con.get('unknown', []))} UNKNOWN" if con.get("unknown") else ""
+        print(
+            f"  CONCEPTS.md: {len(con.get('approved', []))} PI_APPROVED | "
+            f"{len(con.get('pending', []))} PENDING_PI | {len(con.get('rejected', []))} REJECTED{unk_str}"
+        )
+    else:
+        print("  CONCEPTS.md: not created yet (opt-in until non-trivial methods are declared)")
+    briefs = payload.get("pi_briefs") or []
+    if briefs:
+        lb = briefs[-1]
+        print(
+            f"  Latest PI Brief: {lb['path']} (Wave={lb.get('wave') or '-'}, "
+            f"PI Sign-off={lb.get('sign_off') or 'MISSING'})"
+        )
+    else:
+        print("  Latest PI Brief: none")
 
     print("\n3. SWARM NEEDS QUEUE (Prioritized)")
     if not payload["needs"]:
@@ -865,6 +1607,30 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root path (default: CWD).")
     parser.add_argument("--work-dir", type=Path, default=None, help="Directory holding work units & audit dirs.")
     parser.add_argument("--backlog", type=Path, default=None, help="Path to BACKLOG.md / RESEARCH_BACKLOG.md.")
+    parser.add_argument("--concepts", type=Path, default=None, help="Path to CONCEPTS.md.")
+    parser.add_argument(
+        "--pi-brief",
+        type=Path,
+        action="append",
+        default=None,
+        help="Explicit path to a PI_BRIEF*.md file (repeatable for multi-wave briefs).",
+    )
+    parser.add_argument(
+        "--brief-every",
+        type=int,
+        default=2,
+        help="Pace Gate cap: require PI_BRIEF sign-off after this many unbriefed audited units (default: 2; 0 disables).",
+    )
+    parser.add_argument(
+        "--strict-gates",
+        action="store_true",
+        help="Exit with code 1 if any SHORT-level gate violation is detected (for CI / wave-closure / merge gates).",
+    )
+    parser.add_argument(
+        "--strict-promotion-gates",
+        action="store_true",
+        help="Exit with code 1 only on promotion/blind-unlock, active unapproved-concept, or corrupt-JSON violations (safe for pre-commit hooks).",
+    )
     parser.add_argument(
         "--unit-regex",
         type=str,
@@ -879,7 +1645,25 @@ def main() -> int:
     if not work_dir.is_dir():
         print(f"Error: work directory not found: {work_dir}", file=sys.stderr)
         return 1
+
+    if args.backlog is not None and not args.backlog.resolve().is_file():
+        print(f"Error: backlog file not found: {args.backlog}", file=sys.stderr)
+        return 1
+    if args.concepts is not None and not args.concepts.resolve().is_file():
+        print(f"Error: concepts file not found: {args.concepts}", file=sys.stderr)
+        return 1
+    pi_brief_explicit: list[Path] | None = None
+    if args.pi_brief:
+        pi_brief_explicit = []
+        for p in args.pi_brief:
+            rp = p.resolve()
+            if not rp.is_file():
+                print(f"Error: PI brief file not found: {p}", file=sys.stderr)
+                return 1
+            pi_brief_explicit.append(rp)
+
     backlog_path = args.backlog.resolve() if args.backlog else auto_detect_backlog(work_dir, repo_root)
+    concepts_path = args.concepts.resolve() if args.concepts else auto_detect_concepts(work_dir, repo_root)
 
     repeat_by_unit, sceptic_by_unit, scout_reports = scan_audit_reports(repo_root, work_dir, args.unit_regex)
     unit_dirs = sorted(
@@ -888,13 +1672,27 @@ def main() -> int:
     units = [inspect_unit(repo_root, d, args.unit_regex, repeat_by_unit, sceptic_by_unit) for d in unit_dirs]
     apply_supersedes_and_staleness(repo_root, units)
     backlog = parse_backlog(backlog_path)
-    needs = build_needs(units, backlog, scout_reports)
+    concepts = parse_concepts(concepts_path)
+    pi_briefs = scan_pi_briefs(repo_root, work_dir, args.unit_regex, explicit_paths=pi_brief_explicit)
+    lineage = build_lineage(units)
+    needs = build_needs(
+        units,
+        backlog,
+        scout_reports,
+        concepts=concepts,
+        pi_briefs=pi_briefs,
+        brief_every=args.brief_every,
+        global_sceptics=sceptic_by_unit.get("_global", []),
+    )
 
     payload = {
         "repo_root": str(repo_root),
         "work_dir": str(work_dir),
         "units": units,
+        "lineage": lineage,
         "backlog": backlog,
+        "concepts": concepts,
+        "pi_briefs": pi_briefs,
         "scout_reports": scout_reports,
         "needs": needs,
     }
@@ -903,6 +1701,30 @@ def main() -> int:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
         print_human(payload)
+
+    if args.strict_gates:
+        short_needs = [n for n in needs if n.get("level") == "SHORT"]
+        if short_needs:
+            roles = ", ".join(n["role"] for n in short_needs)
+            print(
+                f"STRICT GATE FAILED: {len(short_needs)} SHORT violation(s) [{roles}]",
+                file=sys.stderr,
+            )
+            return 1
+    elif args.strict_promotion_gates:
+        promo_roles = {
+            "explorer (corrupt-json)",
+            "pi / coordinator (concept-gate)",
+            "pi / coordinator (promotion-gate)",
+        }
+        blocking = [n for n in needs if n.get("level") == "SHORT" and n.get("role") in promo_roles]
+        if blocking:
+            roles = ", ".join(n["role"] for n in blocking)
+            print(
+                f"PROMOTION GATE FAILED: {len(blocking)} blocking violation(s) [{roles}]",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 

@@ -15,11 +15,14 @@ Strict Guardrails:
 2. Isolation: Keep all new code, configs, reports, and metrics strictly inside <work_unit_dir>. Do NOT silently mutate global defaults or unrelated modules.
 3. Staging & Handover: If this work takes multiple stages or long compute, break it into independently verifiable stages and write <work_unit_dir>/HANDOVER.md (current state, artifact paths, dead ends tried, exact next step).
 4. Result Contract: Emit structured `metrics.json` / `verdict.json` containing:
-   - `meta`: `id`, `depth_level`, `depends_on` (pinned as `<unit>@<git_sha>`), `supersedes`, `blind_eval_status` (`val_only` | `blind_unlocked`)
+   - `meta`: `id`, `depth_level`, `depends_on` (pinned as `<unit>@<git_sha>`), `supersedes`, `blind_eval_status` (`val_only` | `blind_unlocked`), optional `concepts_used` (list of slugs registered in `CONCEPTS.md`; omit or `[]` for standard/trivial baselines)
    - `headline_claims`: core numbers/invariants to be audited
    - `diagnostics`: auxiliary ablations/variants
-5. Stop-Loss: If 2 consecutive `val`/dev iterations fail to clear <min_effect_size>, stop, document the quantitative failure, and record it as a `Dead End` in `BACKLOG.md`.
-6. Mandatory 3-Question Wrap-Up: Before reporting done, append only high-signal discoveries (next highest-leverage test, falsification test, anomaly/dead end) to `BACKLOG.md`.
+5. Complexity & Plain-Language Duty (Gate 2):
+   - If you propose a non-trivial method/algorithm not yet `PI_APPROVED` in `CONCEPTS.md`, register a 4-line jargon-free card (`PENDING_PI`) and pause for PI approval BEFORE burning heavy compute.
+   - Include `## Plain-Language Intuition & Rejected Simpler Alternatives` (<= 6 lines, no unexplained jargon) in `<work_unit_dir>/report.md` stating what would break if we fell back to a simpler baseline.
+6. Stop-Loss: If 2 consecutive `val`/dev iterations fail to clear <min_effect_size>, stop, document the quantitative failure, and record it as a `Dead End` in `BACKLOG.md`.
+7. Mandatory 3-Question Wrap-Up: Before reporting done, append only high-signal discoveries (next highest-leverage test, falsification test, anomaly/dead end) to `BACKLOG.md`.
 ```
 
 ---
@@ -34,7 +37,7 @@ Mission: Verify that the author's `headline_claims` strictly follow their stated
 
 Rules:
 1. ZERO Code Reuse: Write a standalone verification script (`verify_<target>.py` or standalone test harness) in <audit_dir> with ZERO imports from the author's experiment script or custom evaluation helpers. Re-implement data splits, guard buffers, metrics, and invariant checks independently.
-2. Line-by-Line Integrity & Leakage Audit: Verify split isolation, forbidden features/inputs, scaler/hyperparameter fitting scope, and boundary conditions.
+2. Line-by-Line Integrity, Leakage & Concept-Smuggling Audit: Verify split isolation, forbidden features/inputs, scaler/hyperparameter fitting scope, boundary conditions, AND confirm every non-trivial algorithm/statistical trick in the code is declared in `meta.concepts_used` & `CONCEPTS.md` (flag any undeclared black-box method smuggling as `FAIL` so it cannot pass Gate 3 promotion).
 3. Match `headline_claims`: Compare every unmarked headline metric against your independent recomputation (report exact `max_diff`). `diagnostics` rows are informational only.
 4. Standard Report Header (required at top of `<audit_dir>/<report>.md`):
    - **Role**: `repeat-auditor`
@@ -64,7 +67,8 @@ Rules:
    - **Role**: `val-sceptic`
    - **Targets**: `<expXX>`
    - **Verdict**: `SURVIVED` | `PARTIAL_DISPUTED` | `DISPUTED`
-4. Write every `DISPUTED` finding into `BACKLOG.md` as an `Observation` + `Stuck` or `P0` `Open Idea` with a concrete discriminating test.
+4. Mandatory `## Falsification Boundary` Section: Even when verdict is `SURVIVED`, explicitly state what concrete stress test, regime shift, or assumption violation WOULD flip the verdict to `DISPUTED`. A `SURVIVED` verdict without a concrete falsification boundary is incomplete.
+5. Write every `DISPUTED` finding into `BACKLOG.md` as an `Observation` + `Stuck` or `P0` `Open Idea` with a concrete discriminating test.
 ```
 
 ---
@@ -88,7 +92,8 @@ Rules:
    - **Role**: `release-sceptic`
    - **Targets**: `<expXX>`, `<expYY>`
    - **Verdict**: `SURVIVED` | `PARTIAL_DISPUTED` | `DISPUTED`
-5. Update `BACKLOG.md` (`Observations`, `Stuck`, `Open Ideas`) before closing.
+5. Mandatory `## Falsification Boundary` Section: Even for `SURVIVED` milestone claims, state the explicit regime/assumption boundary where the claim would fail (`DISPUTED`) so the PI knows the exact risk envelope before sign-off.
+6. Update `BACKLOG.md` (`Observations`, `Stuck`, `Open Ideas`) before closing.
 ```
 
 ---
@@ -103,7 +108,7 @@ Mission: Read the ENTIRE ledger (`REGISTRY.md` / `ARCHITECTURE_LEDGER.md`, `BACK
 1. Quantitative Bottleneck Decomposition: What is the #1 largest AND shallowest source of remaining error, bias, latency, or risk?
 2. Anti-Thrashing Audit: Which lines of work have hit diminishing returns (e.g., L1/L2 micro-tweaks) and should be explicitly FROZEN?
 3. Prerequisite Reality Check: For each top candidate, verify on disk what data/code/infra actually exists TODAY vs what requires multi-day setup.
-4. Ranked Top-3 Next-Wave Plan: Provide head-to-head ROI, depth level (`L4 > L3 > L2 > L1`), falsification/stop-loss criteria, and concrete implementation guardrails.
+4. Ranked Top-3 Next-Wave Plan: Provide head-to-head ROI, depth level (`L4 > L3 > L2 > L1`), falsification/stop-loss criteria, concrete implementation guardrails, and flag any new method that will require a `CONCEPTS.md` 4-line PI primer before heavy compute.
 
 Standard Report Header:
 - **Role**: `scout`
@@ -126,5 +131,5 @@ Mission:
 2. Explicitly record `depends_on` (`["expXX@<sha>", ...]`) AND list any verified upstream results intentionally omitted (`not_used`, with justification).
 3. Respect every `DISPUTED` qualification from `Sceptic`—never over-claim a disputed metric.
 4. Before closing a major release (paper PDF + figures, dashboard, or public API/docs), dispatch a read-only **Deliverable Red-Team Audit** to verify zero CRITICAL/MAJOR visual, numerical, cross-reference, or build-warning defects.
-5. Verify zero `STALE` flags and clean `check_ledger.py` status before handoff.
+5. Verify zero `STALE` flags, every promoted/unlocked unit is listed under `Promotions / Unlocks Approved` in an `APPROVED` `PI_BRIEF_waveXX.md`, and clean `check_ledger.py --strict-gates` status before handoff.
 ```
