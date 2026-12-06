@@ -99,7 +99,7 @@ Run this loop for each wave or autonomous sprint:
 1. **Inspect Ledger & `NEEDS`**:
    Run the bundled read-only checker against the project root:
    ```bash
-   python3 ~/.gemini/config/skills/deep-swarm/scripts/check_ledger.py \
+   python3 <skill-directory>/scripts/check_ledger.py \
      --root <project_root> --work-dir <experiments_or_workstreams_dir>
    ```
    Review `SHORT` (audit debt, `STALE` downstream), `WANTED` (`Sceptic` debt, `Scout` due, shallow-depth thrashing alert), and `OPEN` (`P0` ideas, `Stuck`).

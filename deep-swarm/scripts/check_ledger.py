@@ -53,7 +53,7 @@ def parse_depth_rank(depth_level: str | None) -> int | None:
     return int(val)
 
 
-def run_git(repo_root: Path, args: list[str]) -> str:
+def run_git(repo_root: Path, args: list[str], *, strip: bool = True) -> str:
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), *args],
@@ -61,7 +61,7 @@ def run_git(repo_root: Path, args: list[str]) -> str:
             text=True,
             check=False,
         )
-        return proc.stdout.strip()
+        return proc.stdout.strip() if strip else proc.stdout.rstrip("\r\n")
     except OSError:
         return ""
 
@@ -110,14 +110,27 @@ def get_dir_git_state(repo_root: Path, target_dir: Path) -> dict[str, Any]:
     artifact_sha = run_git(repo_root, ["log", "-n", "1", "--format=%h", "--", *pathspecs]) or last_sha
     last_ts = get_commit_timestamp(repo_root, artifact_sha) if artifact_sha else None
 
-    status_out = run_git(repo_root, ["status", "--porcelain", "--", rel_str])
+    status_out = run_git(repo_root, ["status", "--porcelain", "-uall", "--", rel_str], strip=False)
     artifact_dirty = False
     if status_out:
         for line in status_out.splitlines():
+            if len(line) < 4:
+                continue
             fpath = line[3:].strip().split(" -> ")[-1].strip('"')
             if is_artifact_file(fpath):
                 artifact_dirty = True
                 break
+
+    if last_ts is None:
+        mtimes: list[int] = []
+        try:
+            for p in target_dir.rglob("*"):
+                if p.is_file() and is_artifact_file(p.name):
+                    mtimes.append(int(p.stat().st_mtime))
+        except OSError:
+            pass
+        if mtimes:
+            last_ts = max(mtimes)
 
     if not last_sha and status_out:
         state = "untracked"
@@ -175,6 +188,32 @@ def auto_detect_backlog(work_dir: Path, repo_root: Path) -> Path:
     return work_dir / "BACKLOG.md"
 
 
+def _detect_role(text: str) -> str:
+    t = text.lower()
+    if "release-sceptic" in t or "release_sceptic" in t:
+        return "release-sceptic"
+    if "val-sceptic" in t or "val_sceptic" in t:
+        return "val-sceptic"
+    if "sceptic" in t or "red-team" in t or "red_team" in t:
+        return "sceptic"
+    if "scout" in t:
+        return "scout"
+    if "audit" in t or "repeat" in t:
+        return "repeat-auditor"
+    return "unknown"
+
+
+VERDICT_PATTERNS = (
+    ("PARTIAL_DISPUTED", r"PARTIAL[_\-\s]DISPUTED"),
+    ("PASS-WITH-CAVEAT", r"PASS[_\-\s]WITH[_\-\s]CAVEAT"),
+    ("DISPUTED", r"DISPUTED"),
+    ("SURVIVED", r"SURVIVED"),
+    ("FAIL", r"FAIL"),
+    ("PASS", r"PASS"),
+    ("ADVISORY", r"ADVISORY"),
+)
+
+
 def parse_report_header(md_path: Path, unit_regex: str) -> dict[str, Any]:
     """Parse Role, Targets, and Verdict from top 30 lines of an audit/sceptic/scout report."""
     try:
@@ -184,26 +223,17 @@ def parse_report_header(md_path: Path, unit_regex: str) -> dict[str, Any]:
     head_text = "\n".join(head_lines)
     name_lower = md_path.name.lower()
 
-    # Role detection (header first, filename fallback; distinguishes val-sceptic vs release-sceptic)
-    role = "unknown"
+    # Role detection (explicit header first, filename fallback only if header missing/unknown)
     role_m = re.search(
         r"\*\*(?:Role|Agent|Auditor)\*\*\s*:\s*`?([a-zA-Z0-9_\-\s]+)`?",
         head_text,
         re.IGNORECASE,
     )
-    role_hint = (role_m.group(1).lower() if role_m else "") + " " + name_lower
-    if "release-sceptic" in role_hint or "release_sceptic" in role_hint:
-        role = "release-sceptic"
-    elif "val-sceptic" in role_hint or "val_sceptic" in role_hint:
-        role = "val-sceptic"
-    elif "sceptic" in role_hint or "red-team" in role_hint or "red_team" in role_hint:
-        role = "sceptic"
-    elif "scout" in role_hint:
-        role = "scout"
-    elif "audit" in role_hint or "repeat" in role_hint:
-        role = "repeat-auditor"
+    role = _detect_role(role_m.group(1)) if role_m else "unknown"
+    if role == "unknown":
+        role = _detect_role(name_lower)
 
-    # Verdict detection (explicit header first, table fallback for sceptic)
+    # Verdict detection (leading token match first, then word-boundary fallback)
     verdict = None
     verdict_m = re.search(
         r"\*\*(?:Overall\s+|Final\s+|Audit\s+)?Verdict\*\*\s*:\s*(.+)",
@@ -211,23 +241,20 @@ def parse_report_header(md_path: Path, unit_regex: str) -> dict[str, Any]:
         re.IGNORECASE,
     )
     if verdict_m:
-        raw_v = verdict_m.group(1).upper()
-        for token in (
-            "PARTIAL_DISPUTED",
-            "DISPUTED",
-            "SURVIVED",
-            "PASS-WITH-CAVEAT",
-            "FAIL",
-            "PASS",
-            "ADVISORY",
-        ):
-            if token in raw_v:
-                verdict = token
+        raw_v = verdict_m.group(1).strip()
+        for canonical, pat in VERDICT_PATTERNS:
+            if re.match(rf"^[\s`*_\[(\"'~]*({pat})\b", raw_v, re.IGNORECASE):
+                verdict = canonical
                 break
+        if verdict is None:
+            for canonical, pat in VERDICT_PATTERNS:
+                if re.search(rf"\b({pat})\b", raw_v, re.IGNORECASE):
+                    verdict = canonical
+                    break
     elif role in ("sceptic", "val-sceptic", "release-sceptic"):
         upper_head = head_text.upper()
-        has_disp = "DISPUTED" in upper_head
-        has_surv = "SURVIVED" in upper_head
+        has_disp = bool(re.search(r"\bDISPUTED\b", upper_head))
+        has_surv = bool(re.search(r"\bSURVIVED\b", upper_head))
         if has_disp and has_surv:
             verdict = "PARTIAL_DISPUTED"
         elif has_disp:
@@ -275,12 +302,17 @@ def scan_audit_reports(
                 git_ts = get_commit_timestamp(repo_root, repo_rel, is_path=True)
             except ValueError:
                 git_ts = None
+            try:
+                mtime_ts = int(md.stat().st_mtime)
+            except OSError:
+                mtime_ts = 0
             entry = {
                 "path": rel,
                 "role": info["role"],
                 "verdict": info["verdict"],
                 "targets": info["targets"],
                 "git_ts": git_ts,
+                "effective_ts": git_ts if git_ts is not None else mtime_ts,
             }
             if info["role"] == "scout":
                 scout_reports.append(entry)
@@ -297,8 +329,8 @@ def scan_audit_reports(
     # Sort each list chronologically/lexicographically so [-1] is the latest report
     for mapping in (repeat_by_unit, sceptic_by_unit):
         for k in mapping:
-            mapping[k].sort(key=lambda e: (e["git_ts"] or 0, e["path"]))
-    scout_reports.sort(key=lambda e: (e["git_ts"] or 0, e["path"]))
+            mapping[k].sort(key=lambda e: (e["effective_ts"], e["path"]))
+    scout_reports.sort(key=lambda e: (e["effective_ts"], e["path"]))
 
     return repeat_by_unit, sceptic_by_unit, scout_reports
 
@@ -369,7 +401,8 @@ def inspect_unit(
     elif explicit_status == "closed_stoploss":
         lifecycle = "CLOSED_STOPLOSS"
     elif has_report and result_path is not None:
-        if latest_rep and latest_rep.get("verdict") == "FAIL":
+        rep_verdict = latest_rep.get("verdict") if latest_rep else None
+        if rep_verdict == "FAIL":
             lifecycle = "REPEAT_FAIL"
         elif latest_scep and latest_scep.get("verdict"):
             v = latest_scep["verdict"]
@@ -380,8 +413,8 @@ def inspect_unit(
             elif v == "SURVIVED":
                 lifecycle = "SURVIVED"
             else:
-                lifecycle = "REPEATED_PASS"
-        elif rep_audits:
+                lifecycle = "REPEATED_PASS" if rep_verdict in ("PASS", "PASS-WITH-CAVEAT") else "UNCHECKED"
+        elif rep_verdict in ("PASS", "PASS-WITH-CAVEAT"):
             lifecycle = "CLOSED_STOPLOSS" if is_stoploss else "REPEATED_PASS"
         else:
             lifecycle = "UNCHECKED"
@@ -464,6 +497,10 @@ def apply_supersedes_and_staleness(repo_root: Path, units: list[dict[str, Any]])
                     u["stale_reasons"].append(
                         f"upstream {dep_key} diverged from {pinned_sha} (artifact HEAD {up_sha})"
                     )
+                elif anc_pinned_older is None:
+                    u["stale_reasons"].append(
+                        f"upstream {dep_key} pinned commit '{pinned_sha}' not found in git history"
+                    )
 
 
 def parse_backlog(path: Path) -> dict[str, Any]:
@@ -512,7 +549,10 @@ def parse_backlog(path: Path) -> dict[str, Any]:
                 resolved_rows += 1
         elif line.startswith("| **STUCK-"):
             cols = [c.strip() for c in line.strip("|").split("|")]
-            if cols:
+            status_col = cols[-1].upper() if cols else ""
+            if cols and re.match(r"^[\s`*_]*(?:RESOLVED|DONE|CLOSED)\b", status_col):
+                resolved_rows += 1
+            elif cols:
                 stuck.append(cols[0].replace("**", ""))
         elif line.startswith("| **DEAD-END-"):
             dead_ends += 1
@@ -536,6 +576,17 @@ def build_needs(
 ) -> list[dict[str, Any]]:
     needs: list[dict[str, Any]] = []
     active_units = [u for u in units if u["lifecycle"] != "ARCHIVED"]
+
+    corrupt_results = [f"{u['unit_key']} ({u['result_error']})" for u in active_units if u["result_error"]]
+    if corrupt_results:
+        needs.append(
+            {
+                "level": "SHORT",
+                "role": "explorer",
+                "reason": f"{len(corrupt_results)} unit(s) have invalid/unparseable result JSON.",
+                "items": corrupt_results,
+            }
+        )
 
     unchecked = [u["unit_key"] for u in active_units if u["lifecycle"] == "UNCHECKED"]
     if unchecked:
@@ -626,10 +677,10 @@ def build_needs(
     # Units passed Repeat but never Sceptic-audited: only flag frontier / post-latest-sceptic units
     # so historical early-wave ablations do not re-trigger after downstream milestones pass Sceptic.
     all_sceptic_ts = [
-        a["git_ts"]
+        a["effective_ts"]
         for u in active_units
         for a in u["sceptic_audits"]
-        if a.get("git_ts") is not None
+        if a.get("effective_ts")
     ]
     latest_sceptic_ts = max(all_sceptic_ts) if all_sceptic_ts else None
     depended_by_downstream: set[str] = set()
@@ -662,7 +713,7 @@ def build_needs(
 
     # Periodic Scout re-trigger: fire when >= 2 completed units landed after latest Scout report
     completed_units = [u for u in active_units if u["lifecycle"] != "IN_PROGRESS"]
-    latest_scout_ts = scout_reports[-1]["git_ts"] if scout_reports else None
+    latest_scout_ts = scout_reports[-1]["effective_ts"] if scout_reports and scout_reports[-1].get("effective_ts") else None
     if not scout_reports and len(completed_units) >= 3:
         needs.append(
             {
@@ -781,6 +832,8 @@ def print_human(payload: dict[str, Any]) -> None:
         )
         for r in u["stale_reasons"]:
             print(f"        -> STALE: {r}")
+        if u["result_error"]:
+            print(f"        -> JSON ERROR: {u['result_error']}")
 
     bl = payload["backlog"]
     print("\n2. BACKLOG SUMMARY")
